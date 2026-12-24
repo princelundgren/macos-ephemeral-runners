@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,9 +31,13 @@ func (s runnerState) String() string {
 
 // runner is one VM serving exactly one job.
 type runner struct {
+	// name is the runner's name on GitHub, vm its Tart VM's and log's.
 	name     string
+	vm       string
 	cancel   context.CancelFunc
 	finished chan struct{} // closed once the VM is gone
+	// request is the VM's place in the host's queue.
+	request *hostRequest
 
 	mu        sync.Mutex
 	state     runnerState
@@ -94,19 +99,112 @@ fi
 GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0 ACTIONS_RUNNER_INPUT_JITCONFIG="$JIT" exec ./run.sh < /dev/null
 `
 
-// guestSetDNS points every network service in a macOS guest at the DNS
-// servers given as its arguments. On Softnet, the gateway DHCP names as the
-// DNS server doesn't answer macOS guests, so without this nothing resolves.
-const guestSetDNS = `set -eu
+// guestSetDNSMacOS points every network service in a macOS guest at the DNS
+// servers given as its arguments. On Softnet, isolated VMs can't reach the
+// gateway DHCP names as their DNS server, so without this nothing resolves.
+const guestSetDNSMacOS = `set -eu
 /usr/sbin/networksetup -listallnetworkservices | tail -n +2 | sed "s/^\*//" | while IFS= read -r s; do
   /usr/bin/sudo -n /usr/sbin/networksetup -setdnsservers "$s" "$@"
 done
 `
 
+// guestSetDNSLinux does the same in a Linux guest, through systemd-resolved.
+// The routing domain "~." sends every lookup through resolved's stub to these
+// servers alone, even after a lease renewal names the gateway again. Programs
+// that read /run/systemd/resolve/resolv.conf, as Docker does, get these
+// servers listed first.
+const guestSetDNSLinux = `set -eu
+d=/etc/systemd/resolved.conf.d
+/usr/bin/sudo -n mkdir -p "$d"
+printf '[Resolve]\nDNS=%s\nDomains=~.\n' "$*" | /usr/bin/sudo -n tee "$d/ephemeral-runners-dns.conf" >/dev/null
+/usr/bin/sudo -n systemctl restart systemd-resolved
+`
+
+// guestSetDNS is the script that points the pool's guests at its DNS servers.
+func (p Pool) guestSetDNS() string {
+	if p.isMacOS() {
+		return guestSetDNSMacOS
+	}
+	return guestSetDNSLinux
+}
+
+// guestReserveMacOS leaves $1 GB (10^9 bytes) free on a macOS guest's data
+// volume, where jobs run, as on GitHub's standard hosted runners. Tart can't
+// shrink a disk, so an APFS volume in the same container reserves the space
+// above that instead: a reserve takes its size from every other volume in
+// the container, and writes nothing. The volume is never mounted, so jobs
+// can't store files in it.
+const guestReserveMacOS = `set -eu
+target=$(($1 * 1000000000))
+avail() { echo $(($(df -kP /System/Volumes/Data | awk 'NR == 2 { print $4 }') * 1024)); }
+free=$(avail)
+if [ "$free" -lt "$target" ]; then
+  echo "EPH-RESERVE short=$((target - free))"
+  exit 0
+fi
+reserve=$((free - target))
+if [ "$reserve" -gt 0 ]; then
+  container=$(/usr/sbin/diskutil info -plist /System/Volumes/Data | /usr/bin/plutil -extract APFSContainerReference raw -o - -)
+  /usr/bin/sudo -n /usr/sbin/diskutil apfs addVolume "$container" APFS EphReserve -reserve "$reserve" -nomount >/dev/null
+fi
+echo "EPH-RESERVE free=$(avail) reserved=$reserve"
+`
+
+// guestReserveLinux gives a Linux guest a $2 MiB swap file, as GitHub's
+// Ubuntu runners have, and then leaves $1 GB (10^9 bytes) free on its root
+// filesystem, where jobs run. The space above that goes into a file that
+// fallocate marks allocated without writing it, made immutable so a job
+// can't delete it by accident. Either step is skipped when its value is 0.
+// A guest whose image already turns swap on keeps that swap, and a swap
+// file that can't be made is left out; either is logged.
+const guestReserveLinux = `set -eu
+target=$(($1 * 1000000000))
+if [ "$2" -gt 0 ]; then
+  if [ -n "$(/usr/sbin/swapon --noheadings --show=NAME)" ]; then
+    echo "EPH-RESERVE swap kept"
+  elif ! { /usr/bin/sudo -n fallocate -l "${2}MiB" /swapfile &&
+    /usr/bin/sudo -n chmod 0600 /swapfile &&
+    /usr/bin/sudo -n mkswap /swapfile >/dev/null &&
+    /usr/bin/sudo -n swapon /swapfile; }; then
+    echo "EPH-RESERVE swap failed"
+    /usr/bin/sudo -n rm -f /swapfile
+  fi
+fi
+[ "$target" -gt 0 ] || exit 0
+avail() { df -B1 --output=avail / | tail -n 1 | tr -d ' '; }
+free=$(avail)
+if [ "$free" -lt "$target" ]; then
+  echo "EPH-RESERVE short=$((target - free))"
+  exit 0
+fi
+reserve=$((free - target))
+if [ "$reserve" -gt 0 ]; then
+  /usr/bin/sudo -n install -d -m 0700 /var/lib/eph-reserve
+  /usr/bin/sudo -n fallocate -l "$reserve" /var/lib/eph-reserve/reserve
+  /usr/bin/sudo -n chmod 0000 /var/lib/eph-reserve/reserve
+  /usr/bin/sudo -n chattr +i /var/lib/eph-reserve/reserve
+fi
+echo "EPH-RESERVE free=$(avail) reserved=$reserve"
+`
+
+// guestReserve is the command that sizes the pool's guests' free disk and
+// swap like GitHub's standard hosted runners, or nil when the pool turns
+// both off.
+func (p Pool) guestReserve() []string {
+	free, swap := strconv.Itoa(p.freeDiskGB()), strconv.Itoa(p.swapMB())
+	switch {
+	case p.isMacOS() && p.freeDiskGB() > 0:
+		return []string{"/bin/sh", "-c", guestReserveMacOS, "eph", free}
+	case !p.isMacOS() && (p.freeDiskGB() > 0 || p.swapMB() > 0):
+		return []string{"/bin/sh", "-c", guestReserveLinux, "eph", free, swap}
+	}
+	return nil
+}
+
 // runVM takes a runner from capacity to teardown. It never returns until the
 // VM is deleted and its registration is gone.
 func (c *poolController) runVM(ctx context.Context, r *runner) {
-	log := c.log.With(slog.String("runner", r.name))
+	log := c.log.With(slog.String("runner", r.name), slog.String("vm", r.vm))
 	defer close(r.finished)
 
 	err := c.serve(ctx, log, r)
@@ -134,11 +232,26 @@ func (c *poolController) runVM(ctx context.Context, r *runner) {
 }
 
 func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner) error {
-	lease, err := c.host.Acquire(ctx, c.pool.MemoryMB, c.pool.CPU, c.pool.isMacOS())
+	lease, err := c.host.Wait(ctx, r.request)
 	if err != nil {
 		return err
 	}
 	defer c.host.Release(lease)
+	// Pulling the image again while this VM waited can have grown its disk
+	// past what it was charged; it then goes back for the next poll to
+	// charge afresh.
+	if need := c.demand(ctx); need.DiskBytes > lease.need.DiskBytes {
+		return fmt.Errorf("the image's disk grew to %s while this VM waited, past the %s it was charged", need, lease.need)
+	}
+
+	// The check at startup isn't enough: a Softnet upgraded while the
+	// controller runs has lost its setuid bit, and every VM would boot only
+	// to fail. It comes after the host's grant, which can take hours.
+	if c.pool.isolated() {
+		if err := CheckSoftnet(); err != nil {
+			return err
+		}
+	}
 
 	// Everything below runs on cleanup even if ctx is canceled.
 	cleanupCtx := func() (context.Context, context.CancelFunc) {
@@ -147,24 +260,24 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 
 	log.Info("Creating VM", slog.String("image", c.pool.Image), slog.Int("slot", lease.Slot))
 	start := time.Now()
-	if err := c.tart.Clone(ctx, c.pool.Image, r.name); err != nil {
+	if err := c.tart.Clone(ctx, c.pool.Image, r.vm); err != nil {
 		return err
 	}
 	defer func() {
 		cctx, cancel := cleanupCtx()
 		defer cancel()
-		_ = c.tart.Stop(cctx, r.name)
-		if err := c.tart.Delete(cctx, r.name); err != nil {
+		_ = c.tart.Stop(cctx, r.vm)
+		if err := c.tart.Delete(cctx, r.vm); err != nil {
 			log.Error("Failed to delete VM", slog.Any("error", err))
 			return
 		}
 		log.Info("VM deleted")
 	}()
-	if err := c.tart.Configure(ctx, r.name, c.pool.CPU, c.pool.MemoryMB, c.pool.DiskGB, lease.Slot); err != nil {
+	if err := c.tart.Configure(ctx, r.vm, c.pool.CPU, c.pool.MemoryMB, c.pool.DiskGB, lease.Slot); err != nil {
 		return err
 	}
 
-	vmLog, err := os.Create(filepath.Join(c.logDir, r.name+".log"))
+	vmLog, err := os.Create(filepath.Join(c.logDir, r.vm+".log"))
 	if err != nil {
 		return err
 	}
@@ -172,17 +285,34 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 		vmLog.Close()
 		os.Remove(vmLog.Name())
 	}()
-	exited, err := c.tart.Start(r.name, c.pool.tartRunArgs(), vmLog)
+	// Everything written to the VM's log goes through vmOut, which caps it:
+	// the job controls much of what the VM, its commands and its runner print.
+	vmOut := &cappedWriter{w: vmLog, limit: vmLogMax, log: log}
+	exited, err := c.tart.Start(r.vm, c.pool.tartRunArgs(), vmOut)
 	if err != nil {
 		return err
 	}
-	if err := c.waitGuestAgent(ctx, r.name, exited); err != nil {
+	if err := c.waitGuestAgent(ctx, r.vm, exited); err != nil {
 		return err
 	}
 	log.Info("VM booted", slog.Duration("took", time.Since(start).Round(time.Second)))
 	if len(c.pool.DNS) > 0 {
-		if _, err := c.tart.Exec(ctx, r.name, nil, append([]string{"/bin/sh", "-c", guestSetDNS, "eph"}, c.pool.DNS...)...); err != nil {
+		if _, err := c.tart.Exec(ctx, r.vm, nil, append([]string{"/bin/sh", "-c", c.pool.guestSetDNS(), "eph"}, c.pool.DNS...)...); err != nil {
 			return fmt.Errorf("set guest DNS: %w", err)
+		}
+	}
+	// A guest left with more free disk or less swap than asked still runs
+	// its job: a workflow that checks its runner sees the difference.
+	if argv := c.pool.guestReserve(); argv != nil {
+		out, err := c.tart.Exec(ctx, r.vm, nil, argv...)
+		vmOut.Write(out)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			log.Warn("Failed to reserve disk space", slog.Any("error", err))
+		} else {
+			log.Info("Sized guest disk and swap", slog.String("result", strings.TrimSpace(string(out))))
 		}
 	}
 
@@ -199,7 +329,7 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 		// GitHub doesn't refuse because a job is still running on it.
 		cctx, cancel := cleanupCtx()
 		defer cancel()
-		_ = c.tart.Stop(cctx, r.name)
+		_ = c.tart.Stop(cctx, r.vm)
 		err := c.client.RemoveRunner(cctx, int64(jit.Runner.ID))
 		if err != nil && !isNotFound(err) {
 			log.Warn("Failed to remove runner registration", slog.Any("error", err))
@@ -207,8 +337,8 @@ func (c *poolController) serve(ctx context.Context, log *slog.Logger, r *runner)
 	}()
 
 	ready := make(chan struct{})
-	runnerOut := &watchWriter{w: vmLog, needle: []byte("Listening for Jobs"), found: ready}
-	runnerExited, err := c.tart.ExecAsync(r.name, strings.NewReader(jit.EncodedJITConfig+"\n"), runnerOut,
+	runnerOut := &watchWriter{w: vmOut, needle: []byte("Listening for Jobs"), found: ready}
+	runnerExited, err := c.tart.ExecAsync(r.vm, strings.NewReader(jit.EncodedJITConfig+"\n"), runnerOut,
 		"sh", "-c", guestLauncher, "eph", c.pool.RunnerDir, c.pool.RunnerUser)
 	if err != nil {
 		return fmt.Errorf("start runner: %w", err)

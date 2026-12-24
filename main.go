@@ -93,6 +93,9 @@ func main() {
 	}
 	if err != nil {
 		log.Error("Exiting", slog.Any("error", err))
+		if errors.Is(err, errLabelsNotKept) || errors.Is(err, errRecreateHeld) {
+			os.Exit(exitLabelsNotKept)
+		}
 		os.Exit(1)
 	}
 }
@@ -160,13 +163,24 @@ func runnerGroupID(ctx context.Context, client *scaleset.Client, name string) (i
 	return group.ID, nil
 }
 
-func logBudget(log *slog.Logger, cfg *Config, b HostBudget) {
+// logBudget says what the host may give VMs, how it admits them, and how
+// many of each pool's VMs fit at once on an empty host.
+func logBudget(log *slog.Logger, cfg *Config, b HostBudget, imageBytes map[string]int64) {
 	names := make([]string, len(cfg.Deployments))
 	for i, d := range cfg.Deployments {
 		names[i] = d.Name
 	}
 	log.Info("Host budget", slog.Int("memoryMB", b.MemoryMB), slog.Int("vcpus", b.VCPUs),
-		slog.Int("maxMacOSVMs", cfg.Host.MaxMacOSVMs), slog.Any("deployments", names))
+		slog.Int("diskBudgetGB", cfg.Host.DiskBudgetGB), slog.Int("maxMacOSVMs", b.MacOSVMs), slog.Any("deployments", names))
+	log.Info("Admission", slog.Int("vmOverheadMB", cfg.Host.VMOverheadMB), slog.Duration("holdAfter", cfg.Host.HoldAfter.Duration))
+	for _, d := range cfg.Deployments {
+		for _, p := range d.Pools {
+			need := cfg.Host.Demand(p, imageBytes[p.Image])
+			log.Info("Pool", slog.String("deployment", d.Name), slog.String("pool", p.Name), slog.String("vm", need.String()),
+				slog.Int("freeDiskGB", p.freeDiskGB()), slog.Int("swapMB", p.swapMB()),
+				slog.Int("fitAtOnce", b.total().count(need, b.DiskBytes > 0)), slog.Int("maxRunners", p.MaxRunners))
+		}
+	}
 }
 
 func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
@@ -195,12 +209,15 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		return err
 	}
 
-	budget, err := cfg.ResolveBudget()
+	sizes, imagesUsed := imageSizes(ctx, log, cfg, tart)
+	budget, err := cfg.ResolveBudget(sizes)
 	if err != nil {
 		return err
 	}
-	logBudget(log, cfg, budget)
-	host := NewHost(budget.MemoryMB, budget.VCPUs, cfg.Host.MaxMacOSVMs)
+	logBudget(log, cfg, budget, sizes)
+	checkDiskBound(log, cfg, budget, sizes, imagesUsed)
+	checkHoldBound(log, cfg)
+	host := NewHost(budget, cfg.Host.HoldAfter.Duration, log)
 	// Runners get their own context so shutdown can drain them after the
 	// listeners have stopped taking new jobs.
 	runnersCtx, stopRunners := context.WithCancel(context.WithoutCancel(ctx))
@@ -214,19 +231,22 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			return fmt.Errorf("deployment %q: %w", d.Name, err)
 		}
 		for _, pool := range d.Pools {
-			ss, err := ensureScaleSet(ctx, client, groupID, pool)
+			ss, err := ensureScaleSet(ctx, client, log.With(slog.String("deployment", d.Name)), newRecreateGuard(d.Name), groupID, pool)
 			if err != nil {
 				return fmt.Errorf("deployment %q: %w", d.Name, err)
 			}
 			log.Info("Scale set ready", slog.String("deployment", d.Name), slog.String("name", ss.Name),
-				slog.Int("id", ss.ID), slog.Int("maxRunners", pool.MaxRunners), slog.String("image", pool.Image))
-			controllers = append(controllers, &poolController{
+				slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels)), slog.Int("maxRunners", pool.MaxRunners),
+				slog.String("image", pool.Image))
+			c := &poolController{
 				deployment:  d.Name,
 				pool:        pool,
 				prefix:      cfg.Host.VMPrefix,
 				jobTimeout:  d.JobTimeout.Duration,
 				logDir:      logDir,
 				owner:       hostname() + "/" + d.Name + "/" + pool.Name,
+				key:         d.Name + "/" + pool.Name,
+				hostConfig:  cfg.Host,
 				client:      client,
 				scaleSet:    ss,
 				host:        host,
@@ -235,7 +255,9 @@ func run(ctx context.Context, cfg *Config, log *slog.Logger) error {
 				listenerLog: cfg.Host.ListenerLogger().With(slog.String("deployment", d.Name), slog.String("pool", pool.Name)),
 				runnersCtx:  runnersCtx,
 				runners:     map[string]*runner{},
-			})
+			}
+			c.imageBytes.Store(sizes[pool.Image])
+			controllers = append(controllers, c)
 		}
 	}
 
@@ -289,15 +311,19 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 		}
 		log.Info("Softnet ready for isolated networking")
 	}
-	budget, err := cfg.ResolveBudget()
-	if err != nil {
-		return err
-	}
-	logBudget(log, cfg, budget)
+	// The images' sizes count toward the budget, so they come first.
 	if err := checkImages(ctx, cfg, tart); err != nil {
 		return err
 	}
 	log.Info("Images present")
+	sizes, imagesUsed := imageSizes(ctx, log, cfg, tart)
+	budget, err := cfg.ResolveBudget(sizes)
+	if err != nil {
+		return err
+	}
+	logBudget(log, cfg, budget, sizes)
+	checkDiskBound(log, cfg, budget, sizes, imagesUsed)
+	checkHoldBound(log, cfg)
 	for _, d := range cfg.Deployments {
 		client, err := newClient(ctx, d)
 		if err != nil {
@@ -312,15 +338,43 @@ func check(ctx context.Context, cfg *Config, log *slog.Logger) error {
 			if err != nil {
 				return fmt.Errorf("deployment %q: GitHub API check failed: %w", d.Name, err)
 			}
-			state := "will be created on first run"
-			if ss != nil {
-				state = fmt.Sprintf("exists (id %d)", ss.ID)
-			}
-			log.Info("Scale set", slog.String("deployment", d.Name), slog.String("name", p.Name), slog.String("state", state))
+			attrs := append([]any{slog.String("deployment", d.Name), slog.String("name", p.Name)}, scaleSetState(ss, p)...)
+			attrs = append(attrs, newRecreateGuard(d.Name).state(p.Name)...)
+			log.Info("Scale set", attrs...)
 		}
 	}
 	log.Info("Config OK")
 	return nil
+}
+
+// scaleSetState is what check says of pool p's scale set ss, nil if it
+// doesn't exist yet. The labels GitHub holds are what runs-on can name; the
+// controller makes them the config's at its next start by re-creating the
+// set (ensureScaleSet).
+func scaleSetState(ss *scaleset.RunnerScaleSet, p Pool) []any {
+	want := labelNames(scaleSetLabels(p))
+	switch {
+	case ss == nil:
+		return []any{slog.String("state", "will be created on first run"), slog.Any("configLabels", want)}
+	case !sameLabels(ss.Labels, scaleSetLabels(p)):
+		return append([]any{slog.String("state", "labels differ: the set will be re-created at the next start"), slog.Int("id", ss.ID),
+			slog.Any("labels", labelNames(ss.Labels)), slog.Any("configLabels", want)}, scaleSetStatistics(ss)...)
+	default:
+		return append([]any{slog.String("state", "exists"), slog.Int("id", ss.ID), slog.Any("labels", labelNames(ss.Labels))},
+			scaleSetStatistics(ss)...)
+	}
+}
+
+// scaleSetStatistics is what the lookup said of the set's use, which decides
+// whether a re-create may delete it: its counts, or statistics=none when
+// GitHub gave none.
+func scaleSetStatistics(ss *scaleset.RunnerScaleSet) []any {
+	st := ss.Statistics
+	if st == nil {
+		return []any{slog.String("statistics", "none")}
+	}
+	return []any{slog.Int("busyRunners", st.TotalBusyRunners), slog.Int("runningJobs", st.TotalRunningJobs),
+		slog.Int("assignedJobs", st.TotalAssignedJobs)}
 }
 
 func cleanup(ctx context.Context, cfg *Config, log *slog.Logger) error {

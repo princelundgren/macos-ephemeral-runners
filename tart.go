@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Tart wraps the tart CLI.
@@ -29,6 +32,19 @@ func (t *Tart) run(ctx context.Context, stdin io.Reader, args ...string) ([]byte
 		return out.Bytes(), fmt.Errorf("tart %s: %w: %s", args[0], err, strings.TrimSpace(out.String()))
 	}
 	return out.Bytes(), nil
+}
+
+// output runs tart and returns its stdout alone, for output it parses, so a
+// warning on stderr can't break it.
+func (t *Tart) output(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, t.Bin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("tart %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
 }
 
 func (t *Tart) Clone(ctx context.Context, image, name string) error {
@@ -65,6 +81,10 @@ func (t *Tart) Configure(ctx context.Context, name string, cpu, memoryMB, diskGB
 	return os.WriteFile(path, data, 0o644)
 }
 
+// startWaitDelay is how long Start's Wait waits, once Tart has exited, for
+// the output Tart's own children may still be writing.
+const startWaitDelay = 5 * time.Second
+
 // Start boots the VM headless, without audio and without a keyboard or
 // pointer. The returned channel yields once the VM has shut down, however that
 // happens.
@@ -77,11 +97,22 @@ func (t *Tart) Start(name string, extraArgs []string, log io.Writer) (<-chan err
 	cmd := exec.Command(t.Bin, args...)
 	cmd.Stdout = log
 	cmd.Stderr = log
+	// A log that isn't a file reaches Tart through a pipe, which a process
+	// Tart started, such as Softnet, can hold open after Tart exits. Wait
+	// stops waiting for it soon after, so the channel still says when the VM
+	// is gone. Tart that exited cleanly still reports no error.
+	cmd.WaitDelay = startWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tart run: %w", err)
 	}
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		exited <- err
+	}()
 	return exited, nil
 }
 
@@ -111,10 +142,14 @@ type tartVM struct {
 	Name   string `json:"Name"`
 	Source string `json:"Source"`
 	State  string `json:"State"`
+	// Disk is the VM's disk size and Size the space it takes on this Mac,
+	// both in whole GB of 10^9 bytes, or null when Tart can't tell.
+	Disk json.RawMessage `json:"Disk"`
+	Size json.RawMessage `json:"Size"`
 }
 
 func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
-	out, err := t.run(ctx, nil, "list", "--source", source, "--format", "json")
+	out, err := t.output(ctx, "list", "--source", source, "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +158,53 @@ func (t *Tart) List(ctx context.Context, source string) ([]tartVM, error) {
 		return nil, fmt.Errorf("parse tart list: %w", err)
 	}
 	return vms, nil
+}
+
+// ImageSize reads a local VM's or pulled image's disk size and the space it
+// takes on this Mac, in bytes, from `tart list`, which covers both (`tart
+// get` opens local VMs only). Tart sizes disks in whole GB of 10^9 bytes: a
+// raw disk exactly, an ASIF one through diskutil's decimal G, which can add
+// one 512-byte sector. So the disk size it reports, rounded down, is short
+// by a sector at most. The space taken, which it also rounds down, is taken
+// as the next GB up, and as the disk size when Tart doesn't report it.
+func (t *Tart) ImageSize(ctx context.Context, name string) (disk, used int64, err error) {
+	out, err := t.output(ctx, "list", "--format", "json")
+	if err != nil {
+		return 0, 0, err
+	}
+	var vms []tartVM
+	if err := json.Unmarshal(out, &vms); err != nil {
+		return 0, 0, fmt.Errorf("parse tart list: %w", err)
+	}
+	for _, vm := range vms {
+		if vm.Name != name {
+			continue
+		}
+		gb, ok := tartGB(vm.Disk)
+		if !ok {
+			return 0, 0, fmt.Errorf("tart list reports no disk size for %s", name)
+		}
+		disk = int64(math.Floor(gb)) * 1_000_000_000
+		if gb, ok := tartGB(vm.Size); ok {
+			return disk, (int64(math.Floor(gb)) + 1) * 1_000_000_000, nil
+		}
+		return disk, disk, nil
+	}
+	return 0, 0, fmt.Errorf("tart list has no %s", name)
+}
+
+// tartGB reads a size Tart reports in GB, a number or a string such as
+// "17.234".
+func tartGB(raw json.RawMessage) (float64, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		s = string(raw)
+	}
+	gb, err := strconv.ParseFloat(s, 64)
+	if err != nil || gb <= 0 {
+		return 0, false
+	}
+	return gb, true
 }
 
 func tartHome() string {
@@ -170,5 +252,31 @@ func CheckSoftnet() error {
 	if !ok || st.Uid != 0 || info.Mode()&os.ModeSetuid == 0 {
 		return fmt.Errorf("softnet (%s) must be owned by root with the setuid bit for isolated networking; run: sudo chown root:wheel %s && sudo chmod u+s %s", real, real, real)
 	}
-	return nil
+	// Softnet before 0.23.0 has no --version, so a failure here means it's
+	// too old.
+	out, err := exec.Command(real, "--version").Output()
+	if err != nil {
+		return fmt.Errorf("softnet --version failed (%w), so softnet (%s) is likely too old for isolated networking, which needs %s: upgrade it as \"Upgrading Softnet\" in README.md says (unpin, upgrade, set root and the setuid bit, pin)", err, real, minSoftnet)
+	}
+	return checkSoftnetVersion(string(out))
+}
+
+// minSoftnet is the first Softnet that reports its version and whose rules
+// understand @host, which isolated pools use to keep VMs off this Mac.
+const minSoftnet = "0.23.0 or later"
+
+// checkSoftnetVersion fails unless `softnet --version` printed 0.23.0 or later.
+func checkSoftnetVersion(out string) error {
+	fields := strings.Fields(out)
+	if len(fields) == 2 && fields[0] == "softnet" {
+		v, _, _ := strings.Cut(fields[1], "-")
+		var major, minor, patch int
+		if n, _ := fmt.Sscanf(v, "%d.%d.%d", &major, &minor, &patch); n == 3 {
+			if major > 0 || minor >= 23 {
+				return nil
+			}
+			return fmt.Errorf("softnet %s is too old for isolated networking, which needs %s: upgrade it as \"Upgrading Softnet\" in README.md says (unpin, upgrade, set root and the setuid bit, pin)", v, minSoftnet)
+		}
+	}
+	return fmt.Errorf("can't read softnet's version from %q; isolated networking needs Homebrew's Softnet, %s", strings.TrimSpace(out), minSoftnet)
 }
