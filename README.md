@@ -443,12 +443,15 @@ limits to know:
   no rule matches reaches public addresses only, but any allow that matches a
   private address opens it, so `out proto tcp port 443` opens port 443 on
   this Mac, your router and NAS too. Softnet ranks a rule that names a port
-  above one that doesn't, then the longest prefix, so a block such as
-  `out proto tcp 192.168.0.0/16 port 1:65535` beats that allow, while one
-  without a port doesn't. Add such a block for each private range
-  (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`,
-  `169.254.0.0/16`) beside a port allow, and give a `network_allow` host its
-  own `out proto tcp <ip>/32 port 1:65535` allow.
+  above one that doesn't, then the longest prefix, then a rule that names a
+  protocol, so a block such as `out proto tcp 192.168.0.0/16 port 1:65535`
+  beats that allow, while one without a port doesn't. Beside every port allow
+  that isn't limited to public addresses, add such a block, in the allow's
+  own protocol, for each private range (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `198.18.0.0/15`), and
+  give a `network_allow` host its own `out proto tcp <ip>/32 port 1:65535`
+  allow. Any `in` or `out` rule also makes Softnet track connections, so an
+  allowed TCP connection that is idle for over 5 minutes is dropped.
 - **Inside the VM:** jobs run as an admin user with passwordless sudo, like
   GitHub-hosted runners. The VM's single-use runner registration is readable
   from inside the VM; it is valid only for that one job.

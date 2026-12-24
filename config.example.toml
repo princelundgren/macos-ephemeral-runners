@@ -71,9 +71,10 @@ min_idle = 0
 # dns = ["1.1.1.1", "8.8.8.8"]
 # Softnet rules, one per entry, passed to Tart as written (Softnet 0.25.0 or
 # later for protocol and port rules). An allow that names a port opens it on
-# private ranges and this Mac too; see "Tighter rules" in the README. This keeps
-# only DNS to the two resolvers in the dns line above, uncommented; left unset,
-# dns also holds 1.0.0.1 and 8.8.4.4, which these rules block.
+# private ranges and this Mac too; see "Tighter rules" in the README. These
+# limit UDP to DNS at the two resolvers in the dns line above, uncommented, and
+# block ICMP; TCP to public addresses and all traffic to network_allow ranges
+# stay open. Left unset, dns also holds 1.0.0.1 and 8.8.4.4, which these block.
 # softnet_block = ["out proto udp", "out proto icmp"]
 # softnet_allow = ["out proto udp 1.1.1.1/32 port 53", "out proto udp 8.8.8.8/32 port 53"]
 

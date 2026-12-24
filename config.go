@@ -148,8 +148,9 @@ type Pool struct {
 	// SoftnetAllow and SoftnetBlock are Softnet rules, one per entry, passed
 	// to Tart as written: anything Softnet accepts, such as
 	// "out proto udp 1.1.1.1/32 port 53". Softnet ranks a rule that names a
-	// port above any that doesn't, then the longest prefix, so an allow rule
-	// with a port opens that port on private ranges and this Mac too.
+	// port above any that doesn't, then the longest prefix, then one that
+	// names a protocol, so an allow rule with a port opens that port on
+	// private ranges and this Mac too.
 	// SoftnetBlock adds to the block on this Mac that isolated pools get.
 	SoftnetAllow []string `toml:"softnet_allow"`
 	SoftnetBlock []string `toml:"softnet_block"`
